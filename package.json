@@ -1,0 +1,13 @@
+{
+  "name": "@bbebee/lyric-source-lrclib",
+  "version": "1.3.0",
+  "description": "LRCLIB default lyric source for BBeBee",
+  "type": "module",
+  "scripts": {
+    "compile": "node scripts/compile.mjs",
+    "validate": "node scripts/validate.mjs",
+    "test": "node scripts/validate.mjs --test"
+  },
+  "author": "LRCLIB Community / BBeBee",
+  "license": "MIT"
+}
