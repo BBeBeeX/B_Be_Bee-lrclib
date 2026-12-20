@@ -2,14 +2,20 @@
 // plugin-lyric-sources' sandbox. The runner exposes `httpFetch` (host-proxied,
 // restricted to allowedHosts) and calls `searchLyrics({ title, artist, duration })`.
 //
+// Duration rule: when the audio duration (milliseconds) is known, a candidate
+// is only returned if its duration is within 5 seconds of the audio's
+// (DURATION_TOLERANCE_SEC) — on every tier below. If nothing fits, null is
+// returned rather than lyrics of a differently-sized track. Without a known
+// duration there is nothing to compare, so the unrestricted fallbacks apply.
+//
 // Fetch policy: exact match first, fuzzy search as fallback —
 //   1. /api/get with track_name + artist_name (+ duration when known),
 //      trying the cleaned title and then the raw title; a hit returns
 //      synced lyrics, else plain, else the instrumental marker.
 //   2. /api/search?q="artist title" — duration-windowed tiers
-//      (synced within 3s, then 6s; plain within 4s), then any synced,
-//      then any plain.
-//   3. /api/search?q=title — title-only last resort.
+//      (synced within 3s, then within tolerance; plain within tolerance),
+//      or with unknown duration any synced, then any plain.
+//   3. /api/search?q=title — title-only last resort, same duration rule.
 
 async function searchLyrics(query) {
   const { title, artist, duration } = query;
@@ -17,7 +23,14 @@ async function searchLyrics(query) {
 
   const trimmedTitle = title.trim();
   const trimmedArtist = (artist || '').trim();
-  const durationSec = duration && duration > 0 ? Math.round(duration / 1000) : 0;
+  // Exact audio duration in seconds, plus the whole seconds /api/get expects.
+  // Both are 0 when the duration is unknown.
+  const durationSecExact = duration && duration > 0 ? duration / 1000 : 0;
+  const durationSec = Math.round(durationSecExact);
+
+  // Largest accepted gap, in seconds, between a LRCLIB track's duration and
+  // the audio's duration. Candidates outside this window are never returned.
+  const DURATION_TOLERANCE_SEC = 5;
 
   const headers = {
     'User-Agent': 'BBeBee-MusicPlayer/1.0.0 (https://github.com/BBeBee)',
@@ -48,6 +61,20 @@ async function searchLyrics(query) {
     return null;
   }
 
+  // Whether a candidate's duration is within `toleranceSec` of the audio
+  // duration, compared against the exact (possibly fractional) audio length.
+  // Only meaningful when durationSec > 0; a candidate carrying no usable
+  // duration counts as 0 seconds and therefore never passes.
+  function isDurationClose(candidate, toleranceSec) {
+    return Math.abs((candidate.duration || 0) - durationSecExact) <= toleranceSec;
+  }
+
+  // First entry of `list` having `field` ('syncedLyrics' / 'plainLyrics') and
+  // a duration within the tolerance of the audio duration.
+  function findWithinTolerance(list, field) {
+    return list.find((it) => it && it[field] && isDurationClose(it, DURATION_TOLERANCE_SEC));
+  }
+
   let lastNetworkError = null;
 
   // 1. Try exact match via /api/get
@@ -74,7 +101,9 @@ async function searchLyrics(query) {
 
         if (res && res.status === 200) {
           const data = await parseBody(res);
-          if (data) {
+          // The audio duration was sent along, yet still verify the response
+          // against the tolerance instead of relying on the server's own window.
+          if (data && (durationSec <= 0 || isDurationClose(data, DURATION_TOLERANCE_SEC))) {
             if (data.syncedLyrics && data.syncedLyrics.trim()) {
               return data.syncedLyrics;
             }
@@ -105,20 +134,21 @@ async function searchLyrics(query) {
         let match = null;
 
         if (durationSec > 0) {
-          match = list.find((it) => it && it.syncedLyrics && Math.abs((it.duration || 0) - durationSec) <= 3);
+          // Duration known: every tier stays inside the tolerance window; the
+          // narrow first tier only prefers the closest-duration synced match.
+          match = list.find((it) => it && it.syncedLyrics && isDurationClose(it, 3));
           if (!match) {
-            match = list.find((it) => it && it.syncedLyrics && Math.abs((it.duration || 0) - durationSec) <= 6);
+            match = findWithinTolerance(list, 'syncedLyrics');
           }
           if (!match) {
-            match = list.find((it) => it && it.plainLyrics && Math.abs((it.duration || 0) - durationSec) <= 4);
+            match = findWithinTolerance(list, 'plainLyrics');
           }
-        }
-
-        if (!match) {
+        } else {
+          // Duration unknown: nothing to compare against, take the first hit.
           match = list.find((it) => it && it.syncedLyrics);
-        }
-        if (!match) {
-          match = list.find((it) => it && it.plainLyrics);
+          if (!match) {
+            match = list.find((it) => it && it.plainLyrics);
+          }
         }
 
         if (match) {
@@ -145,7 +175,14 @@ async function searchLyrics(query) {
       if (res && res.status === 200) {
         const list = await parseBody(res);
         if (Array.isArray(list) && list.length > 0) {
-          const match = list.find((it) => it && (it.syncedLyrics || it.plainLyrics));
+          // Same duration rule as above; only an unknown duration lets us take
+          // the first entry carrying any lyrics.
+          let match = null;
+          if (durationSec > 0) {
+            match = findWithinTolerance(list, 'syncedLyrics') || findWithinTolerance(list, 'plainLyrics');
+          } else {
+            match = list.find((it) => it && (it.syncedLyrics || it.plainLyrics));
+          }
           if (match) {
             return match.syncedLyrics || match.plainLyrics || null;
           }
